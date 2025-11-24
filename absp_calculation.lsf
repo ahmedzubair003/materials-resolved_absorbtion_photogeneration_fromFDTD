@@ -1,0 +1,638 @@
+##############################################
+# Solar generation rate
+# This script calculates the electrical generation 
+# rate by assuming that each absorbed photon generates 
+# one electron-hole pair.  
+# The FDTD source intensity is normalized to match the 
+# standard AM1.5 solar power spectrum.
+# This object also saves the data to a data file that 
+# can be imported into the Generation rate object within 
+# Lumerical's DEVICE, for further electrical simulation.
+#
+# Notes: 
+#   Exporting the generation rate for DEVICE
+#       This object exports the generation rate data
+#       in a form that can be easily imported into 
+#       the Import Generation rate object.  
+#   Exporting multiple periods
+#       Typical FDTD simulations include a single period
+#       of the structure, while typical DEVICE simulations
+#       include many periods.  This script will array the 
+#       generation rate data to several periods, simplifying 
+#       the process of importing the data into DEVICE.  
+#    Jsc calculation in 2D/3D simulations
+#       When calculating Jsc in 3D simulations, we assume the source
+#       propagation is along Z. In 2D, propagation along Y.
+#
+# Input properties
+# export filename:    file name used to export generation rate data to DEVICE
+# axis to average:    the 2D DEVICE solver can only import 2D generation rate data.  
+# average dimension:  the dimension to compress, by averaging the generation rate over that dimension. 'x' or 'y', or 'none'.  Only for 3D simulations.
+# periods:            the number of periods to array the generation rate.
+#                     implemented when compressing in one dimension.
+# make plots:         if set to 1, the analysis script will create plots of the absorption and generation rate
+# bandgap:            bandgap of the solar active material in the unit of eV (default value is for Si)
+#
+# Output properties
+# Pabs:          power absorbed per unit volume at each position (units: fraction of source power/m^3)
+# Pabs_thermal:  thermal power produced per unit volume at each position, normalized to the solar spectrum (units: W/m^3)
+# Pabs_total:    total absorbed power vs frequency
+# G:             electrical generation rate as a function of x,y,z (units: charge pairs/m^3/s)
+# G_export       the generation rate exported to DEVICE (averaged and/or arrayed)  (units: charge pairs/m^3/s)
+# Jsc:           short circuit current (units: Amp, or Amp/m in 2D)
+#
+# Tags: generation rate electron hole charge device short circuit current
+#
+# Copyright 2018 Lumerical Solutions Inc
+##############################################
+
+
+# get position vectors from monitor
+# Note that the monitor interpolation is disabled, so we also need the offset vectors
+f=getdata("field","f");
+x=getdata("field","x",1);
+y=getdata("field","y",1);
+z=getdata("field","z",1);
+delta_x=getdata("field","delta_x",1);
+delta_y=getdata("field","delta_y",1);
+if (havedata("field","dimension")==3) {
+  delta_z=getdata("field","delta_z",1);
+} else {
+  delta_z = 0;
+}
+
+Nx = length(x);
+Ny = length(y);
+Nz = length(z);
+Nf = length(f);
+
+##########################################################################
+# Calculate spatial absorption
+?"Starting absorption (Pabs) calculation";
+W  = meshgrid4d(4,x,y,z,f*2*pi);             # create 4D matrix of f
+SP = meshgrid4d(4,x,y,z,sourcepower(f));     # 4D matrix of source power
+
+# calculate spatial absorption from each field component separately  (watts/m^3)
+if (havedata("index","index_x")) {
+  Pabs_x = 0.5*eps0*W*(abs(getdata("field","Ex",1))^2*imag(getdata("index","index_x",1)^2));
+  Pabs_y = 0.5*eps0*W*(abs(getdata("field","Ey",1))^2*imag(getdata("index","index_y",1)^2));
+} else {
+  Pabs_x = matrix(Nx,Ny,Nz,Nf);
+  Pabs_y = matrix(Nx,Ny,Nz,Nf);
+}
+if (havedata("index","index_z")) {
+  Pabs_z = 0.5*eps0*W*(abs(getdata("field","Ez",1))^2*imag(getdata("index","index_z",1)^2));
+} else {
+  Pabs_z = matrix(Nx,Ny,Nz,Nf);
+}
+
+# spatially interpolate absorption to standard mesh cell locations 
+Pabs_matrix = ( interp(Pabs_x,x+delta_x,y,z,f,x,y,z,f) +
+                interp(Pabs_y,x,y+delta_y,z,f,x,y,z,f) +
+                interp(Pabs_z,x,y,z+delta_z,f,x,y,z,f) ) / SP;
+Pabs_x=0; Pabs_y=0; Pabs_z=0; W=0; SP=0; # Clear variables to free memory
+# end absorption calculation
+
+
+##########################################################################
+# Calculate generation rate
+?"Starting generation rate (G) calculation";
+
+# Get the AM1.5 solar spectrum
+lam_nm = solar(0)*1e9;       # solar spectrum wavelength vector, in units of nm.
+Psolar  = solar(1)*1e-9;     # solar power spectrum, in units of Watts/m^2/nm
+f_solar = 1e9*c/lam_nm;      # solar spectrum frequency vector, in units of Hz
+Nf_solar = length(f_solar);
+
+# select the region of solar spectrum covered by the monitor data
+fc = (bandgap*e)/h;
+fl = max([min(f_solar),min(f),fc]);
+#fl = max([min(f_solar),min(f)]);
+fh = min([max(f_solar),max(f)]);
+fi = find((f_solar>=fl)&(f_solar<=fh));
+f_solar = f_solar(fi);
+lam_nm = lam_nm(fi);
+Psolar = Psolar(fi);
+Nf_solar = length(f_solar);
+nm = Psolar/sourceintensity(f_solar);   # units of 1/nm
+nm = meshgrid4d(4,x,y,z,nm);
+
+
+# Calculate number of absorbed photon per unit volume
+# assume this is equal to the number of generated electron/hole pairs
+if (havedata("index","index_x")) {
+  gx = abs(getdata("field","Ex",1))^2 * imag(eps0*getdata("index","index_x",1)^2);
+  gy = abs(getdata("field","Ey",1))^2 * imag(eps0*getdata("index","index_y",1)^2);
+} else {
+  gx = matrix(Nx,Ny,Nz,Nf);
+  gy = matrix(Nx,Ny,Nz,Nf);
+}
+if (havedata("index","index_z")) {
+  gz = abs(getdata("field","Ez",1))^2 * imag(eps0*getdata("index","index_z",1)^2);
+} else {
+  gz = matrix(Nx,Ny,Nz,Nf);
+}
+
+# sum contribution from each component, multiply by required constants, and
+# interpolate absorption to standard mesh cell locations and solar frequency vector
+g = 0.5 * ( interp(gx,x+delta_x,y,z,f,x,y,z,f_solar) +
+            interp(gy,x,y+delta_y,z,f,x,y,z,f_solar) +
+            interp(gz,x,y,z+delta_z,f,x,y,z,f_solar) ) / hbar;
+gx=0;  gy=0;   gz=0;             # clear variables, to free memory
+
+# Calculate the generation rate by integrating 'g' over wavelength
+# The generate rate is the number of electron hole pairs per unit volume per second.  (units: 1/m^3/s)
+G_matrix = integrate2(g*nm,4,lam_nm);
+
+# Calculate the heat produced in the solar cell by considering the bandgap of the active material
+f_cutoff = (bandgap*e)/h; # f cutoff in Hz
+fi_cutoff = find(f_solar > f_cutoff); # freq index for E > bandgap
+f_cutoff = f_cutoff * linspace(1,1,length(f_solar)); # construct the freq vector
+E_thermal = (f_solar-f_cutoff)*h; # heat produced in Joule
+if(length(fi_cutoff)<length(f_solar)){ # set E=0 for E<bandgap only when it applies
+E_thermal(length(fi_cutoff)+1:length(E_thermal)) = matrix(length(f_solar)-length(fi_cutoff)); }
+E_thermal = meshgrid4d(4,x,y,z,E_thermal); 
+E_thermal_total = E_thermal*g; # heat produced by photons with E > bandgap, units of W/m^3
+Pheat_matrix = integrate2(E_thermal_total*nm,4,lam_nm);
+
+g=0;
+# end generation rate calculation
+
+##########################################################
+# unfold data if symmetry BC's were used.
+?"Unfolding";
+if ( (length(getdata("field","x",1)) != length(getdata("field","x",2))) ) {
+  ?"Warning:symmetry detected. Heat generation results do not support symmetry.";
+  xTemp         = x;
+  x             = [-x(Nx:-1:2); x];
+  PabsTemp      = Pabs_matrix;
+  Pabs_matrix   = matrix(2*Nx-1,Ny,Nz,Nf);
+  GTemp         = G_matrix;
+  G_matrix      = matrix(2*Nx-1,Ny,Nz);
+  PheatTemp     = Pheat_matrix;
+  Pheat_matrix = matrix(2*Nx-1,Ny,Nz);
+  #E_thermal_totalTemp=E_thermal_total;
+  #E_thermal_total_matrix=matrix(2*Nx-1,Ny,Nz,Nf_solar);
+  Pabs_matrix(1:(Nx-1),1:Ny,1:Nz,1:Nf)    = PabsTemp(Nx:-1:2,1:Ny,1:Nz,1:Nf);
+  Pabs_matrix(Nx:(2*Nx-1),1:Ny,1:Nz,1:Nf) = PabsTemp;
+  G_matrix(1:(Nx-1),1:Ny,1:Nz)            = GTemp(Nx:-1:2,1:Ny,1:Nz);
+  G_matrix(Nx:(2*Nx-1),1:Ny,1:Nz)         = GTemp;
+  Pheat_matrix(1:(Nx-1),1:Ny,1:Nz)        = PheatTemp(Nx:-1:2,1:Ny,1:Nz);
+  Pheat_matrix(Nx:(2*Nx-1),1:Ny,1:Nz)     = PheatTemp;
+  #E_thermal_total_matrix(1:(Nx-1),1:Ny,1:Nz,:)    = E_thermal_totalTemp(Nx:-1:2,1:Ny,1:Nz,:);
+  #E_thermal_total_matrix(Nx:(2*Nx-1),1:Ny,1:Nz,:) = E_thermal_totalTemp;
+  Nx      = length(x);
+}
+if (length(getdata("field","y",1)) != length(getdata("field","y",2))) {
+  ?"Warning:symmetry detected. Heat generation results do not support symmetry.";
+  yTemp         = y;
+  y             = [-y(Ny:-1:2); y];
+  PabsTemp      = Pabs_matrix;
+  Pabs_matrix   = matrix(Nx,2*Ny-1,Nz,Nf);
+  GTemp         = G_matrix;
+  G_matrix      = matrix(Nx,2*Ny-1,Nz);
+  PheatTemp     = Pheat_matrix;
+  Pheat_matrix = matrix(Nx,2*Ny-1,Nz);
+  #E_thermal_totalTemp=E_thermal_total;
+  #E_thermal_total_matrix=matrix(Nx,2*Ny-1,Nz,Nf_solar);
+  Pabs_matrix(1:Nx,1:(Ny-1),1:Nz,1:Nf)    = PabsTemp(1:Nx,Ny:-1:2,1:Nz,1:Nf);
+  Pabs_matrix(1:Nx,Ny:(2*Ny-1),1:Nz,1:Nf) = PabsTemp;
+  G_matrix(1:Nx,1:(Ny-1),1:Nz)            = GTemp(1:Nx,Ny:-1:2,1:Nz);
+  G_matrix(1:Nx,Ny:(2*Ny-1),1:Nz)         = GTemp;
+  Pheat_matrix(1:Nx,1:(Ny-1),1:Nz)        = PheatTemp(1:Nx,Ny:-1:2,1:Nz);
+  Pheat_matrix(1:Nx,Ny:(2*Ny-1),1:Nz)     = PheatTemp;  
+  #E_thermal_total_matrix(:,1:(Ny-1),:,:)    = E_thermal_totalTemp(:,Ny:-1:2,:,:);
+  #E_thermal_total_matrix(1:Nx,Ny:(2*Ny-1),1:Nz,:) = E_thermal_totalTemp;
+  Ny      = length(y);
+}
+PabsTemp=0; GTemp=0;  PheatTemp=0;  # Clear memory
+# end of unfolding
+
+##########################################################
+# starting index based filtering operation
+
+# extract data from the index monitor
+n_monitor = getdata("index","index_x");
+#?size(n_monitor);
+
+# get ABS and NP material data from the material database
+n_real_ABS = real(getfdtdindex(mat_ABS,f,min(f),max(f)));
+n_imag_ABS = imag(getfdtdindex(mat_ABS,f,min(f),max(f)));
+n_real_NP = real(getfdtdindex(mat_NP,f,min(f),max(f)));
+n_imag_NP = imag(getfdtdindex(mat_NP,f,min(f),max(f)));
+n_real_Shell = real(getfdtdindex(mat_Shell,f,min(f),max(f)));
+n_imag_Shell = imag(getfdtdindex(mat_Shell,f,min(f),max(f)));
+
+
+# 4D matrix for materials for storing comparator results
+filter_real_ABS = matrix(Nx,Ny,Nz,Nf);
+filter_imag_ABS = matrix(Nx,Ny,Nz,Nf);
+filter_real_NP = matrix(Nx,Ny,Nz,Nf);
+filter_imag_NP = matrix(Nx,Ny,Nz,Nf);
+filter_real_Shell = matrix(Nx,Ny,Nz,Nf);
+filter_imag_Shell = matrix(Nx,Ny,Nz,Nf);
+
+# relative difference for almosequal comparator
+rel_diff = 1e-15;
+
+real_ABS_filter = almostequal(n_real_ABS(wl_idx), pinch(real(n_monitor),4,wl_idx),rel_diff);
+imag_ABS_filter = almostequal(n_imag_ABS(wl_idx), pinch(imag(n_monitor),4,wl_idx),rel_diff);
+
+real_NP_filter = almostequal(n_real_NP(wl_idx),pinch(real(n_monitor),4,wl_idx),rel_diff);
+imag_NP_filter = almostequal(n_imag_NP(wl_idx),pinch(imag(n_monitor),4,wl_idx),rel_diff);
+
+real_Shell_filter = almostequal(n_real_Shell(wl_idx),pinch(real(n_monitor),4,wl_idx),rel_diff);
+imag_Shell_filter = almostequal(n_imag_Shell(wl_idx),pinch(imag(n_monitor),4,wl_idx),rel_diff);
+
+#i = 551;
+#?size(n_real_ABS(i));
+#?size(pinch(real(n_monitor),4,i));
+#?size(almostequal(n_real_ABS(i),pinch(real(n_monitor),4,i),rel_diff));
+#?size(filter_real_ABS(1:Nx,1:Ny,1:Nz,i));
+
+# 2 stage comparator for material 1: ABS
+
+for (i=1:Nf) {
+    filter_real_ABS(1:Nx,1:Ny,1:Nz,i) =  real_ABS_filter;
+    filter_imag_ABS(1:Nx,1:Ny,1:Nz,i) =  imag_ABS_filter;
+}
+# merge both comparator into a filter
+final_filter_ABS=filter_real_ABS*filter_imag_ABS;
+final_filter_ABS(:,:,1,:) = 1;
+final_filter_ABS(:,:,end,:) = 1;
+final_filter_ABS_3D = real_ABS_filter*imag_ABS_filter;
+final_filter_ABS_3D(:,:,1) = 1;
+final_filter_ABS_3D(:,:,end) = 1;
+
+# 2 stage comparator for material 2: NP
+
+for (i=1:Nf) {
+    filter_real_NP(1:Nx,1:Ny,1:Nz,i) =  real_NP_filter;
+    filter_imag_NP(1:Nx,1:Ny,1:Nz,i) =  imag_NP_filter;
+}
+# merge both comparator into a filter
+final_filter_NP=filter_real_NP*filter_imag_NP;
+final_filter_NP_3D = real_NP_filter*imag_NP_filter;
+# 2 stage comparator for material 3: Shell
+
+for (i=1:Nf) {
+    filter_real_Shell(1:Nx,1:Ny,1:Nz,i) =  real_Shell_filter;
+    filter_imag_Shell(1:Nx,1:Ny,1:Nz,i) =  imag_Shell_filter;
+}
+# merge both comparator into a filter
+final_filter_Shell=filter_real_Shell*filter_imag_Shell;
+final_filter_Shell_3D=real_Shell_filter*imag_Shell_filter;
+
+
+final_filter_total_3D = final_filter_Shell_3D + final_filter_NP_3D + final_filter_ABS_3D;
+
+
+# Find linear indices of zero entries
+index_zeros = find(final_filter_total_3D == 0);
+
+# Get matrix dimensions
+dims = size(final_filter_total_3D);
+nx = dims(1);
+ny = dims(2);
+nz = dims(3);
+
+# Convert each linear index to (i, j, k)
+i_nx = mod(index_zeros-1, nx) + 1;
+temp = floor((index_zeros-1)/nx);
+j_ny = mod(temp, ny) + 1;
+k_nz = floor(temp/ny) + 1;
+
+## Display results with clear spacing between indices
+#?"Indices of zeros:";
+for (p = 1:length(index_zeros))
+{
+    #? num2str(i(p)) + " " + num2str(j(p)) + " " + num2str(k(p)),/;
+    #? matrix3D(i_nx(p), j_ny(p), k_nz(p));
+    
+    final_filter_ABS_3D(i_nx(p), j_ny(p), k_nz(p)) = 1;
+    final_filter_ABS(i_nx(p), j_ny(p), k_nz(p),:) = 1;
+}
+
+final_filter_total_3D = final_filter_Shell_3D + final_filter_NP_3D + final_filter_ABS_3D;
+
+# 2 stage comparator for material 2: NP
+#for (i=1:Nf) {
+    #filter_real_NP(1:Nx,1:Ny,1:Nz,i) =  almostequal(n_real_NP(i),pinch(real(n_monitor),4,i),rel_diff);
+    #filter_imag_NP(1:Nx,1:Ny,1:Nz,i) =  almostequal(n_imag_NP(i),pinch(imag(n_monitor),4,i),rel_diff);
+#}
+## merge both comparator into a filter
+#final_filter_NP=filter_real_NP*filter_imag_NP;
+
+##########################################################
+# Export data to DEVICE.  Compress data in 3rd dimension, and Array the generation rate 'periods' time
+
+# check inputs
+dim = getdata("field","dimension");
+if ((%average dimension% != "x") & (%average dimension% != "y")) {   %average dimension% = "none";                              }
+if ( periods < 1 )                                               {   periods=1;                                                 }
+if ( (dim==2) & (%average dimension% != "none") )                {   message("Warning! Should not average in 2D simulations."); } 
+
+
+# average data over 3rd dimension for export to DEVICE
+if (%average dimension% == "x") {
+  G_temp = matrix(2,Ny,Nz);
+  G_temp(1,1:Ny,1:Nz) = integrate2(G_matrix,1,x)/(max(x)-min(x));
+  G_temp(2,1:Ny,1:Nz) = integrate2(G_matrix,1,x)/(max(x)-min(x));
+  Pheat_temp = matrix(2,Ny,Nz);
+  Pheat_temp(1,1:Ny,1:Nz) = integrate2(Pheat_matrix,1,x)/(max(x)-min(x));
+  Pheat_temp(2,1:Ny,1:Nz) = integrate2(Pheat_matrix,1,x)/(max(x)-min(x));
+  x_export = [min(x), max(x)];
+  G_matrix_export = G_temp;
+  Pheat_matrix_export = Pheat_temp;
+  y_export = y;
+  z_export = z;
+}
+if (%average dimension% == "y") {
+  G_temp = matrix(Nx,2,Nz);
+  G_temp(1:Nx,1,1:Nz) = integrate2(G_matrix,2,y)/(max(y)-min(y));
+  G_temp(1:Nx,2,1:Nz) = integrate2(G_matrix,2,y)/(max(y)-min(y));
+  Pheat_temp = matrix(Nx,2,Nz);
+  Pheat_temp(1:Nx,1,1:Nz) = integrate2(Pheat_matrix,2,y)/(max(y)-min(y));
+  Pheat_temp(1:Nx,2,1:Nz) = integrate2(Pheat_matrix,2,y)/(max(y)-min(y));
+  y_export = [min(y), max(y)];
+  G_matrix_export = G_temp;
+  Pheat_matrix_export = Pheat_temp;  
+  x_export = x;
+  z_export = z;
+}
+if ((dim==3) & (%average dimension% == "none")) {       ## this is the working loop
+  G_matrix_export = G_matrix;
+  Pheat_matrix_export = Pheat_matrix;
+  x_export = x;
+  y_export = y;
+  z_export = z;
+}
+if ((dim==2) & (%average dimension% == "none")) {
+  G_matrix_export = matrix(Nx,Ny,2);
+  G_matrix_export(1:Nx,1:Ny,1) = G_matrix;
+  G_matrix_export(1:Nx,1:Ny,2) = G_matrix;
+  Pheat_matrix_export = matrix(Nx,Ny,2);
+  Pheat_matrix_export(1:Nx,1:Ny,1) = Pheat_matrix;
+  Pheat_matrix_export(1:Nx,1:Ny,2) = Pheat_matrix;
+  x_export = x;
+  y_export = y;
+  z_export = [-1e-6,1e-6];
+  Nz=2;
+}
+# array data to include multiple periods for export to DEVICE.  
+if ( (%average dimension% == "x") & (periods>1) ) {
+  temp = G_matrix_export;
+  Ptemp = Pheat_matrix_export;
+  for(i=1;i<periods;i=i+1){
+    G_matrix_export = [G_matrix_export, temp(1:length(x_export),2:Ny,1:Nz)];
+    Pheat_matrix_export = [Pheat_matrix_export, Ptemp(1:length(x_export),2:Ny,1:Nz)];
+    y_export = [y_export; y(2:Ny)+max(y_export)-min(y_export)];
+  }
+  y_export = y_export  - (max(y_export) + min(y_export))/2;  # re-center at zero
+}
+if ( ((%average dimension%=="none") | (%average dimension%=="y")) & (periods>1) ) { # for 3D and 2D, stretch in x direction only
+  temp = G_matrix_export;
+  Ptemp = Pheat_matrix_export;
+  for(i=1;i<periods;i=i+1){
+    G_matrix_export = [G_matrix_export; temp(2:Nx,1:length(y_export),1:Nz)];
+    Pheat_matrix_export = [Pheat_matrix_export; Ptemp(2:Nx,1:length(y_export),1:Nz)];
+    x_export = [x_export; x(2:Nx)+max(x_export)-min(x_export)];
+  }
+  x_export = x_export  - (max(x_export) + min(x_export))/2;  # re-center at zero
+}
+temp=0;
+
+# Use proper variable name for export to DEVICE data file.
+# create backup copy of original data
+x_original=x;
+y_original=y;
+z_original=z;
+G=G_matrix_export;
+x=x_export;
+y=y_export;
+z=z_export;
+Pabs_thermal = rectilineardataset("Pabs_thermal",x,y,z);
+Pabs_thermal.addattribute("Pabs_thermal",Pheat_matrix_export); # watt/m^3
+
+if(length(%G export filename%)>0){
+  ?"save data file for DEVICE";
+  matlabsave(%G export filename%,x,y,z,G);
+}
+if(length(%Q export filename%)>0){
+  ?"save data file for DEVICE";
+  matlabsave(%Q export filename%,Pabs_thermal);
+}
+  
+
+# revert back to standard position vectors
+x = x_original;
+y = y_original;
+z = z_original;
+Nz=length(z);
+
+
+##########################################################
+# Calculate the short circuit current (Jsc)
+normLengthX = max(x) - min(x);
+normLengthY = max(y) - min(y);
+Igen = e*integrate2(G_matrix,1:3,x,y,z);	# A
+if (dim==3) {
+  Jsc = Igen/(normLengthX*normLengthY);  # A/m^2
+} else {
+  Jsc = Igen/(normLengthX);  # A/m^2
+}
+# end Jsc calculation
+
+# re-calculate Jsc for exported data, to confirm result is the same
+normLengthX = max(x_export) - min(x_export);
+normLengthY = max(y_export) - min(y_export);
+normLengthZ = max(z_export) - min(z_export);
+Igen_export = e*integrate2(G_matrix_export,1:3,x_export,y_export,z_export);	# A
+if (dim==3) {
+  Jsc_export  = Igen_export/(normLengthX*normLengthY);  # A/m^2
+} else {
+  Jsc_export  = Igen_export/(normLengthX*normLengthZ);  # A/m^2
+}
+
+
+# create data sets
+Pabs = rectilineardataset("Pabs",x,y,z);
+Pabs.addparameter("lambda",c/f,"f",f);
+Pabs.addattribute("Pabs",Pabs_matrix);
+
+Pabs_thermal_export = Pabs_thermal;
+
+Pabs_thermal = rectilineardataset("Pabs_thermal",x,y,z);
+Pabs_thermal.addattribute("Pabs_thermal",Pheat_matrix); # watt/m^3
+
+G = rectilineardataset("G",x,y,z);
+G.addattribute("G",G_matrix);
+
+
+
+G_export = rectilineardataset("G export",x_export,y_export,z_export);
+G_export.addattribute("G",G_matrix_export);
+
+Pabs_temp_total = integrate2(Pabs_matrix,1:3,x,y,z);
+Pabs_total = matrixdataset("Pabs total");
+Pabs_total.addparameter("lambda",c/f,"f",f);
+#Pabs_total.addattribute("Pabs_total",integrate2(Pabs_matrix,1:3,x,y,z));
+Pabs_total.addattribute("Pabs_total",Pabs_temp_total);
+
+if  (length(getdata("field","x",1)) == length(getdata("field","x",2))){
+    if(length(getdata("field","y",1)) == length(getdata("field","y",2))) {  #if no symmetry, calculate total thermal
+Pabs_total.addattribute("Pabs_thermal_total",interp(integrate2(E_thermal_total*nm,1:3,x,y,z),f_solar,f) ); # watt/nm
+}}
+#Jsc_matrix=Jsc;
+#Jsc = matrixdataset("Jsc");
+#Jsc.addattribute("Jsc",Jsc_matrix);
+Jsc=Jsc;  # return as a simple matrix, rather than dataset
+
+
+####################################################################################
+
+#filter_ABS_3D = sum(final_filter_ABS,4);
+#filter_NP_3D = sum(final_filter_NP,4);
+#filter_Shell_3D = sum(final_filter_Shell,4);
+
+#ones_idx_ABS = filter_ABS_3D > 0;
+ones_idx_ABS = final_filter_ABS_3D;
+ones_idx_ABS(:,:,1) = 1;
+ones_idx_ABS(:,:,end) = 1;
+#ones_idx_NP = filter_NP_3D > 0;
+ones_idx_NP = final_filter_NP_3D;
+#ones_idx_Shell = filter_Shell_3D > 0;
+ones_idx_Shell = final_filter_Shell_3D;
+#ones_idx_ABS = ~(ones_idx_NP + ones_idx_Shell);
+
+#?size(ones_idx_ABS);
+
+Pabs_temp_NP = integrate2(Pabs_matrix*final_filter_NP,1:3,x,y,z);
+Pabs_temp_ABS = integrate2(Pabs_matrix*final_filter_ABS,1:3,x,y,z);
+Pabs_temp_Shell = integrate2(Pabs_matrix*final_filter_Shell,1:3,x,y,z);
+
+#Pabs_temp_ABS = integrate2(Pabs_matrix*final_filter_ABS,1:3,x,y,z);
+
+Pabs_ABS = matrixdataset("Pabs ABS");
+Pabs_ABS.addparameter("lambda",c/f,"f",f);
+Pabs_ABS.addattribute("Pabs_ABS",Pabs_temp_ABS);
+#Pabs_ABS = integrate2(Pabs_matrix*final_filter_ABS,1:3,x,y,z);
+
+#Pabs_NP_temp = integrate2(Pabs_matrix*final_filter_NP,1:3,x,y,z);
+#Pabs_NP_temp = Pabs_temp_total - Pabs_temp_ABS;
+
+Pabs_NP = matrixdataset("Pabs NP");
+Pabs_NP.addparameter("lambda",c/f,"f",f);
+Pabs_NP.addattribute("Pabs_NP",Pabs_temp_NP);
+#Pabs_NP.addattribute("Pabs_NP",integrate2(Pabs_matrix*final_filter_NP,1:3,x_export,y_export,z_export));
+#Pabs_NP = integrate2(Pabs_matrix*final_filter_NP,1:3,x,y,z);
+
+Pabs_Shell = matrixdataset("Pabs Shell");
+Pabs_Shell.addparameter("lambda",c/f,"f",f);
+Pabs_Shell.addattribute("Pabs_Shell",Pabs_temp_Shell);
+
+Pabs_temp = Pabs_temp_ABS + Pabs_temp_NP + Pabs_temp_Shell;
+Pabs_filtered = matrixdataset("Pabs total filtered");
+Pabs_filtered.addparameter("lambda",c/f,"f",f);
+Pabs_filtered.addattribute("Pabs_total_filter", Pabs_temp);
+
+#filters = matrixdataset("filters");
+#filters.addattribute("ABS", final_filter_ABS);
+#filters.addattribute("NP",final_filter_NP);
+final_filter_total_3D = final_filter_Shell_3D + final_filter_NP_3D + final_filter_ABS_3D;
+
+final_filter_total = rectilineardataset("map",x,y,z);
+final_filter_total.addattribute("map",final_filter_total_3D);
+#matlabsave("filter_ABS",final_filter_ABS);
+
+#G_wo_parasitic = rectilineardataset("G wo parasitic",x_export,y_export,z_export);
+#?size(G_matrix_export);
+#?size(G_matrix);
+#?size(final_filter_ABS);
+G_new = G_matrix_export*ones_idx_ABS;
+
+# Find linear indices of zero entries
+index_neg = find(G_new < 0);
+
+# Get matrix dimensions
+dims = size(G_new);
+nx = dims(1);
+ny = dims(2);
+nz = dims(3);
+
+# Convert each linear index to (i, j, k)
+i_nx = mod(index_neg-1, nx) + 1;
+temp = floor((index_neg-1)/nx);
+j_ny = mod(temp, ny) + 1;
+k_nz = floor(temp/ny) + 1;
+
+if (index_neg>1){
+## Display results with clear spacing between indices
+#?"Indices of zeros:";
+    for (p = 1:length(index_neg))
+    {
+        #? num2str(i(p)) + " " + num2str(j(p)) + " " + num2str(k(p)),/;
+        #? matrix3D(i_nx(p), j_ny(p), k_nz(p));
+        
+        G_new(i_nx(p), j_ny(p), k_nz(p)) = 0;
+    }
+}
+#matlabsave("G_no_parasitic",x_export,y_export,z_export,G_new);
+
+G = G_new;
+
+if(length(%G_new export filename%)>0){
+  ?"save data file for DEVICE";
+  matlabsave(%G_new export filename%,x,y,z,G);
+}
+
+G_improved = rectilineardataset("G",x,y,z);
+G_improved.addattribute("G",G_new);
+
+map_ABS= rectilineardataset("map",x,y,z);
+map_ABS.addattribute("map",ones_idx_ABS);
+
+map_NP= rectilineardataset("map",x,y,z);
+map_NP.addattribute("map",ones_idx_NP);
+
+map_Shell= rectilineardataset("map",x,y,z);
+map_Shell.addattribute("map",ones_idx_Shell);
+
+normLengthX = max(x_export) - min(x_export);
+normLengthY = max(y_export) - min(y_export);
+Igen_export = e*integrate2(G_new,1:3,x_export,y_export,z_export);	      # A
+Jsc_export_updated  = Igen_export/(normLengthX*normLengthY);                # A/m^2
+Jsc_corrected = Jsc_export_updated/10;
+
+##########################################################
+# create plots and output results to prompt
+?"Current from simulation volume: " + num2str(Igen) + " A";
+?"Short circuit current: " + num2str(Jsc) + " A/m^2    ("+num2str(Jsc/10)+" mA/cm^2)";
+?"Exported data short circuit current: " + num2str(Jsc_export) + " A/m^2";
+?"Max generation rate: " + num2str(max(G_improved.G)) + " 1/m^3/s";
+?"Short circuit current (no para): " + num2str(Jsc_export_updated) + " A/m^2    ("+num2str(Jsc_export_updated/10)+" mA/cm^2)";
+
+
+# plot results
+if (%make plots%) {  
+  pos = (max(y)+min(y))/2;
+  val = log10(pinch(G.G,2,find(y,pos)));
+  image(x*1e9,z*1e9,val,"x (nm)","z (nm)","G at y=" + num2str(round(pos*1e9)) + "nm");
+  val = pinch(pinch(Pabs.Pabs,4,Nf/2),2,find(y,pos));
+  image(x*1e9,z*1e9,val,"x (nm)","z (nm)","Pabs at y=" + num2str(round(pos*1e9)) + "nm, lambda="+num2str(round(c/f(Nf/2)*1e9))+" nm");
+
+  pos = (max(x)+min(x))/2;
+  val = log10(pinch(G.G,1,find(x,pos)));
+  image(y*1e9,z*1e9,val,"y (nm)","z (nm)","G at x=" + num2str(round(pos*1e9)) + "nm");
+  val = pinch(pinch(Pabs.Pabs,4,Nf/2),1,find(x,pos));
+  image(y*1e9,z*1e9,val,"y (nm)","z (nm)","Pabs at x=" + num2str(round(pos*1e9)) + "nm, lambda="+num2str(round(c/f(Nf/2)*1e9))+" nm");
+
+  pos = (max(z)+min(z))/2;
+  val = log10(pinch(G.G,3,find(z,pos)));
+  image(x*1e9,y*1e9,val,"x (nm)","y (nm)","G at z=" + num2str(round(pos*1e9)) + "nm");
+  val = pinch(pinch(Pabs.Pabs,4,Nf/2),3,find(z,pos));
+  image(x*1e9,y*1e9,val,"x (nm)","y (nm)","Pabs at z=" + num2str(round(pos*1e9)) + "nm, lambda="+num2str(round(c/f(Nf/2)*1e9))+" nm");
+
+  plot(c/f*1e9,integrate2(Pabs.Pabs,1:3,x,y,z),"wavelength (nm)","absorbed power");
+}
+
